@@ -97,8 +97,17 @@ fun goals_json () =
    Returns fragments in FORWARD execution order. *)
 fun flatten_frags frags =
   let
+    (* HOL4 (since d28fd73e7) linearizes `q by tac` as a bracket opened by
+       FOpenBy (q, k).  Lower that opener to the Subgoal atom + THEN1 shape
+       that frag_text / merge_by_steps already understand, so `P` by tac is
+       still merged into one atomic step (per-goal distribution semantics).
+       Returned in REVERSE order, ready to prepend onto the accumulator. *)
+    fun openRev (TacticParse.FOpenBy (q, k)) =
+          [TacticParse.FFOpen (TacticParse.FOpenThen1 k),
+           TacticParse.FAtom (TacticParse.Subgoal q)]
+      | openRev opn = [TacticParse.FFOpen opn]
     fun go [] acc = rev acc
-      | go (TacticParse.FFOpen opn :: rest) acc = go rest (TacticParse.FFOpen opn :: acc)
+      | go (TacticParse.FFOpen opn :: rest) acc = go rest (openRev opn @ acc)
       | go (TacticParse.FFMid mid :: rest) acc = go rest (TacticParse.FFMid mid :: acc)
       | go (TacticParse.FFClose cls :: rest) acc = go rest (TacticParse.FFClose cls :: acc)
       | go (TacticParse.FAtom a :: rest) acc = go rest (TacticParse.FAtom a :: acc)
@@ -106,7 +115,7 @@ fun flatten_frags frags =
           go rest (rev (flatten_frags inner) @ acc)
       | go (TacticParse.FBracket (opn, inner, cls, _) :: rest) acc =
           (* open -> inner body -> close *)
-          let val flat = TacticParse.FFOpen opn :: flatten_frags inner @ [TacticParse.FFClose cls]
+          let val flat = rev (openRev opn) @ flatten_frags inner @ [TacticParse.FFClose cls]
           in go rest (rev flat @ acc) end
       | go (TacticParse.FMBracket (opn, mid, cls, [], _) :: rest) acc =
           (* degenerate: open -> close *)
@@ -126,7 +135,7 @@ fun flatten_frags frags =
 
 (* Map a tac_frag_open to the goalFrag open function name *)
 fun openFragName TacticParse.FOpen = "open_paren"
-  | openFragName TacticParse.FOpenThen1 = "open_then1"
+  | openFragName (TacticParse.FOpenThen1 _) = "open_then1"
   | openFragName TacticParse.FOpenFirst = "open_first"
   | openFragName TacticParse.FOpenRepeat = "open_repeat"
   | openFragName TacticParse.FOpenTacsToLT = "open_tacs_to_lt"
@@ -137,6 +146,10 @@ fun openFragName TacticParse.FOpen = "open_paren"
   | openFragName (TacticParse.FOpenSplit (i, _)) = "open_split_lt " ^ Int.toString i
   | openFragName TacticParse.FOpenSelect = "open_select_lt"
   | openFragName TacticParse.FOpenFirstLT = "open_first_lt"
+  (* FOpenBy is lowered in flatten_frags; FOpenSufficesBy needs the source
+     text, so frag_text handles it directly. *)
+  | openFragName (TacticParse.FOpenBy _) = ""
+  | openFragName (TacticParse.FOpenSufficesBy _) = ""
 
 (* Map a tac_frag_mid to the goalFrag next function name *)
 fun midFragName TacticParse.FNextFirst = "next_first"
@@ -186,6 +199,12 @@ fun frag_text proofBody (TacticParse.FAtom a) =
              then "sg " ^ raw else raw
          | _ => raw
       end
+  | frag_text proofBody (TacticParse.FFOpen (TacticParse.FOpenSufficesBy ((s, e), _))) =
+      (* Same lowering HOL4's LSP walker uses: open a THEN1 frame with the
+         real suffices_by primitive, then step the body inside it. *)
+      "open_then1_with (BasicProvers.suffices_byA (" ^
+      String.substring (proofBody, s, e - s) ^
+      ", Tactical.ALL_TAC)) (Context.snapshot())"
   | frag_text _ (TacticParse.FFOpen opn) = openFragName opn
   | frag_text _ (TacticParse.FFMid mid) = midFragName mid
   | frag_text _ (TacticParse.FFClose cls) = closeFragName cls
@@ -602,7 +621,7 @@ fun extract_resume_goal_json suspension_name label_name =
   let
     val (asms, concl) = resume_goal_terms suspension_name label_name
     fun typed_term_to_string t =
-      Lib.with_flag (Globals.show_types, true) term_to_string t
+      HOLFlags.with_bflags [(Parse.show_types, true)] term_to_string t
     val json = "{\"asms\":" ^ json_string_array (map typed_term_to_string asms) ^
                ",\"goal\":" ^ json_string (typed_term_to_string concl) ^ "}"
   in
